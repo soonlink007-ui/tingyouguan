@@ -23,7 +23,7 @@ import { callWithRetry, RetryCancelledError, sleep } from "./retry";
 const FIELDS = actionFields<typeof Actions>();
 
 // 版本号：用户定为 2.0 起，以后每一个新版本增加 0.1（2.1、2.2…）。
-const APP_VERSION = "7.0";
+const APP_VERSION = "7.1";
 
 const DEFAULT_URL = "https://www.youtube.com/watch?v=-FI7tLfbF3s";
 // 一小段静音 WAV：点播放时先在手势里播一下，解锁 iOS 音频，
@@ -172,27 +172,73 @@ function phoneItemFraction(item: PhoneDownloadItemProgress): number {
 }
 
 /** 取整档文件到手机、边取边报已取字节（v6.1 进度提示用，
- *  v6.9 修 iPhone「下载到本地」Load failed）：v6.1 起这里用
- *  fetch 响应体的流式读取（res.body.getReader()）报进度，
- *  但空间的整档地址是 hatch-spaces:// 内部协议（./blobs/…），
- *  iPhone 的 WebView 对这种内部地址不支持流式读响应体，一读
- *  就报 Load failed、已取 0 字节——服务端整档明明已拼好
- *  100%（发聊天附件能完整播放），失败只在这条取文件路上。
- *  播放取段一直用整份 res.blob()、在 iPhone 上是通的，所以
- *  这里改成多层兜底、绝不再用流式 reader：
- *  ① XMLHttpRequest 取整份，onprogress 报已取字节（进度面板
- *     照样有真实字节进度）；
- *  ② fetch + res.blob() 整份取（和播放取段同一条已验证的路），
- *     失败退避重试；
- *  ③ 已知整档大小时按 2MB 一块 Range 分块取再拼（每块和一
- *     段音频差不多大），服务器不支持 Range 就退回整份。
- *  哪一层取到非空文件就用哪一层；全失败才抛中文错误（带原
- *  始报错细节），不再把光秃秃的英文 Load failed 扔给用户。
- *  取消走 AbortSignal，取消不重试。 */
+ *  v6.9 修 iPhone「下载到本地」Load failed，v7.1 修大文件卡
+ *  70% 已取 0 B）：空间的整档地址是 hatch-spaces:// 内部协
+ *  议（./blobs/…）。v6.1 的 fetch 流式读（res.body.getReader）
+ *  在 iPhone WebView 一读就 Load failed（v6.9 已去掉，绝不
+ *  要加回来）；v6.9 改成先 XMLHttpRequest 整份取、再 fetch
+ *  整份、最后才分块，12 MB 的节目 iPhone 下载成功，但
+ *  2026-12-24 实测 62.7 MB 大文件（OYbDlUlc494，整档已拼
+ *  好、云端封装缓存也在）点「下载到本地」又卡住：总进度停
+ *  在 70%（云端那 70% 已完成）、已取 0 B 长时间不动。根因
+ *  是整份取大文件时 iPhone 不给进度回调、请求又迟迟不成功
+ *  也不报错，而旧代码任何一种取法都没有超时，第一种取法
+ *  挂住就永远轮不到后面的分块取法，看起来就是卡死。
+ *  v7.1 改法（改取文件逻辑不要改回去）：
+ *  ① 已知大小且大于 4 MB 的大文件，优先按 2 MB 一块 Range
+ *     分块逐块取（每块和一段音频差不多大，播放取段在 iPhone
+ *     上是通的），取完一块就报一次已取字节，进度一块一块
+ *     往前走，不再长时间 0 B 无反馈；单块失败/超时只重试
+ *     这一块（最多 3 次、最后一次换 XHR 取法），已取到的块
+ *     不丢、不用从头来，面板写明正在重试第几块。
+ *  ② 每种取法都有超时：分块每块 60 秒，XHR 整份取 30 秒
+ *     没新进度就判定挂住并中断，fetch 整份取按大小给总时
+ *     限；超时如实记下原因并自动换下一种取法，绝不无限卡
+ *     住。小文件/大小未知仍先 XHR 报进度、再 fetch 整份。
+ *  ③ 服务器不支持 Range（把整份都给了）就直接用那份；
+ *     分块全失败再退回 XHR 整份、fetch 整份。全失败才抛中
+ *     文错误（带最后一次的原始原因），不把光秃秃的英文
+ *     Load failed 扔给用户。取消走 AbortSignal，取消不重试。 */
 function abortError(): Error {
   const err = new Error("cancelled");
   err.name = "AbortError";
   return err;
+}
+
+function fetchTimeoutError(label: string, timeoutMs: number): Error {
+  return new Error(
+    `${label}超时（等了 ${Math.round(timeoutMs / 1000)} 秒没取到）`,
+  );
+}
+
+/** 给一次取文件加总时限：超时就中断这次请求并抛超时错误，
+ *  调用方据此换下一种取法；用户点了取消仍是 AbortError，
+ *  不会被误报成超时、也不会被重试。 */
+async function withFetchTimeout<T>(
+  signal: AbortSignal,
+  timeoutMs: number,
+  label: string,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (signal.aborted) throw abortError();
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => ctrl.abort();
+  signal.addEventListener("abort", onParentAbort, { once: true });
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
+  try {
+    return await run(ctrl.signal);
+  } catch (err) {
+    if (signal.aborted) throw abortError();
+    if (timedOut) throw fetchTimeoutError(label, timeoutMs);
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener("abort", onParentAbort);
+  }
 }
 
 function xhrFetchBlobWithProgress(
@@ -200,6 +246,7 @@ function xhrFetchBlobWithProgress(
   signal: AbortSignal,
   onProgress: (bytes: number, totalBytes: number | null) => void,
   expectedBytes: number,
+  opts?: { headers?: Record<string, string>; stallMs?: number },
 ): Promise<Blob> {
   return new Promise<Blob>((resolve, reject) => {
     if (signal.aborted) {
@@ -207,12 +254,41 @@ function xhrFetchBlobWithProgress(
       return;
     }
     const xhr = new XMLHttpRequest();
+    // v7.1 停滞看门狗：整份取大文件时 iPhone 可能不给进度
+    // 回调、请求挂住不报错。30 秒没有任何新字节就判定挂住、
+    // 中断这次取法，让上层换分块/整份 fetch，不要无限卡 0 B。
+    const stallMs = opts?.stallMs ?? 30_000;
+    let lastLoaded = 0;
+    let lastProgressAt = Date.now();
+    let stalled = false;
+    const watchdog = window.setInterval(() => {
+      if (Date.now() - lastProgressAt >= stallMs) {
+        stalled = true;
+        xhr.abort();
+      }
+    }, 1_000);
     const onAbort = () => xhr.abort();
     signal.addEventListener("abort", onAbort, { once: true });
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const cleanup = () => {
+      window.clearInterval(watchdog);
+      signal.removeEventListener("abort", onAbort);
+    };
     xhr.open("GET", url, true);
     xhr.responseType = "blob";
+    for (const [name, value] of Object.entries(opts?.headers ?? {})) {
+      xhr.setRequestHeader(name, value);
+    }
+    // 总时限兜底：按最慢约 80 KB/s 估，至少 3 分钟、最多
+    // 15 分钟；有进度在走时靠停滞看门狗判断，不误杀慢取。
+    xhr.timeout = Math.min(
+      900_000,
+      Math.max(180_000, (expectedBytes / 80_000) * 1_000),
+    );
     xhr.onprogress = (event) => {
+      if (event.loaded > lastLoaded) {
+        lastLoaded = event.loaded;
+        lastProgressAt = Date.now();
+      }
       const total =
         event.lengthComputable && event.total > 0
           ? event.total
@@ -228,7 +304,11 @@ function xhrFetchBlobWithProgress(
         return;
       }
       const blob = xhr.response as Blob | null;
-      if (xhr.status >= 200 && xhr.status < 300 && blob && blob.size > 0) {
+      if (
+        (xhr.status >= 200 && xhr.status < 300) &&
+        blob &&
+        blob.size > 0
+      ) {
         onProgress(blob.size, expectedBytes > 0 ? expectedBytes : blob.size);
         resolve(new Blob([blob], { type: "audio/mp4" }));
         return;
@@ -238,12 +318,32 @@ function xhrFetchBlobWithProgress(
     xhr.onerror = () => {
       cleanup();
       reject(
-        signal.aborted ? abortError() : new Error("取文件网络中断（Load failed）"),
+        signal.aborted
+          ? abortError()
+          : new Error("取文件网络中断（Load failed）"),
+      );
+    };
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(
+        signal.aborted
+          ? abortError()
+          : fetchTimeoutError("整份取文件", xhr.timeout),
       );
     };
     xhr.onabort = () => {
       cleanup();
-      reject(abortError());
+      if (signal.aborted) {
+        reject(abortError());
+      } else if (stalled) {
+        reject(
+          new Error(
+            `整份取文件 ${Math.round(stallMs / 1000)} 秒没有新进度，判定挂住`,
+          ),
+        );
+      } else {
+        reject(abortError());
+      }
     };
     xhr.send();
   });
@@ -253,40 +353,134 @@ async function fetchBlobOnce(
   url: string,
   signal: AbortSignal,
   headers?: Record<string, string>,
-): Promise<{ blob: Blob; status: number; totalBytes: number | null }> {
-  const res = await fetch(url, { cache: "no-store", signal, headers });
-  if (!res.ok) throw new Error(`取文件返回 ${res.status}`);
-  const lengthHeader = Number(res.headers.get("content-length") ?? "");
-  const totalBytes =
-    Number.isFinite(lengthHeader) && lengthHeader > 0 ? lengthHeader : null;
-  const blob = await res.blob();
-  if (blob.size === 0) throw new Error("取到的文件是空的");
-  return { blob, status: res.status, totalBytes };
+  timeoutMs?: number,
+): Promise<{
+  blob: Blob;
+  status: number;
+  totalBytes: number | null;
+  contentRange: string | null;
+}> {
+  const run = async (fetchSignal: AbortSignal) => {
+    const res = await fetch(url, {
+      cache: "no-store",
+      signal: fetchSignal,
+      headers,
+    });
+    if (!res.ok) throw new Error(`取文件返回 ${res.status}`);
+    const lengthHeader = Number(res.headers.get("content-length") ?? "");
+    const totalBytes =
+      Number.isFinite(lengthHeader) && lengthHeader > 0 ? lengthHeader : null;
+    const contentRange = res.headers.get("content-range");
+    const blob = await res.blob();
+    if (blob.size === 0) throw new Error("取到的文件是空的");
+    return { blob, status: res.status, totalBytes, contentRange };
+  };
+  // v7.1：fetch 整份/分块取都带总时限，挂住就超时换取法，
+  // 不再无限等（旧代码没有时限，大文件卡 0 B 就是这么来的）。
+  return timeoutMs && timeoutMs > 0
+    ? withFetchTimeout(signal, timeoutMs, "取文件", run)
+    : run(signal);
 }
 
+/** 大文件分块取（v7.1 优先路）：按 2 MB 一块 Range 逐块取
+ *  再拼，取完一块报一次已取字节；单块失败/超时只重试这一
+ *  块（最多 3 次，最后一次换 XHR），已取到的块保留。服务
+ *  器不支持 Range、把整份都给了（200）就直接用那份。 */
 async function fetchBlobInRangeChunks(
   url: string,
   signal: AbortSignal,
   expectedBytes: number,
   onProgress: (bytes: number, totalBytes: number | null) => void,
+  onAttempt?: (note: string) => void,
 ): Promise<Blob> {
   const chunkBytes = 2 * 1024 * 1024;
+  const totalChunks = Math.max(1, Math.ceil(expectedBytes / chunkBytes));
   const parts: Blob[] = [];
   let loaded = 0;
   while (loaded < expectedBytes) {
     if (signal.aborted) throw abortError();
     const end = Math.min(expectedBytes, loaded + chunkBytes) - 1;
-    const { blob, status } = await fetchBlobOnce(url, signal, {
-      Range: `bytes=${loaded}-${end}`,
-    });
-    if (status !== 206) {
-      // 服务器不支持 Range、把整份都给了：直接用整份。
-      onProgress(blob.size, blob.size);
-      return new Blob([blob], { type: "audio/mp4" });
+    const wantBytes = end - loaded + 1;
+    const chunkIndex = Math.min(
+      totalChunks,
+      Math.floor(loaded / chunkBytes) + 1,
+    );
+    let lastError: Error | null = null;
+    let chunkDone = false;
+    for (let attempt = 1; attempt <= 3 && !chunkDone; attempt += 1) {
+      if (signal.aborted) throw abortError();
+      try {
+        if (attempt < 3) {
+          const { blob, status, contentRange } = await fetchBlobOnce(
+            url,
+            signal,
+            { Range: `bytes=${loaded}-${end}` },
+            60_000,
+          );
+          if (status !== 206) {
+            // 服务器不支持 Range、把整份都给了：直接用整份。
+            onProgress(blob.size, blob.size);
+            return new Blob([blob], { type: "audio/mp4" });
+          }
+          const rangeStart = contentRange
+            ? Number(/bytes\s+(\d+)-/.exec(contentRange)?.[1] ?? NaN)
+            : NaN;
+          if (Number.isFinite(rangeStart) && rangeStart !== loaded) {
+            throw new Error(
+              `分块位置对不上（要第 ${loaded} 字节起，给了第 ${rangeStart} 字节起）`,
+            );
+          }
+          if (blob.size > wantBytes) {
+            throw new Error(
+              `这一块给多了（${blob.size} / ${wantBytes} 字节）`,
+            );
+          }
+          parts.push(blob);
+          loaded += blob.size;
+          chunkDone = true;
+        } else {
+          // 前两次 fetch 没取到这一块：换 XHR 带 Range 取。
+          const blob = await xhrFetchBlobWithProgress(
+            url,
+            signal,
+            () => undefined,
+            wantBytes,
+            {
+              headers: { Range: `bytes=${loaded}-${end}` },
+              stallMs: 45_000,
+            },
+          );
+          if (blob.size > wantBytes) {
+            // XHR 没认 Range、把整份都给了：直接用整份。
+            onProgress(blob.size, blob.size);
+            return blob;
+          }
+          parts.push(blob);
+          loaded += blob.size;
+          chunkDone = true;
+        }
+        onProgress(Math.min(loaded, expectedBytes), expectedBytes);
+      } catch (err) {
+        if (
+          signal.aborted ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          throw abortError();
+        }
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt < 3) {
+          onAttempt?.(
+            `第 ${chunkIndex}/${totalChunks} 块没取到（${lastError.message}），正在重试这一块，已取的 ${fmtBytes(loaded)} 不用从头来…`,
+          );
+          await sleep(1_000 * attempt);
+        }
+      }
     }
-    parts.push(blob);
-    loaded += blob.size;
-    onProgress(Math.min(loaded, expectedBytes), expectedBytes);
+    if (!chunkDone) {
+      throw new Error(
+        `分块取到第 ${chunkIndex}/${totalChunks} 块时重试 3 次都没取到（${lastError?.message ?? "未知原因"}），已取 ${fmtBytes(loaded)} / ${fmtBytes(expectedBytes)}`,
+      );
+    }
   }
   const whole = new Blob(parts, { type: "audio/mp4" });
   if (whole.size !== expectedBytes) {
@@ -307,46 +501,65 @@ async function fetchBlobWithProgress(
   },
 ): Promise<Blob> {
   const expectedBytes = opts?.expectedBytes ?? 0;
-  const attempts: { label: string; run: () => Promise<Blob> }[] = [
-    {
-      label: "正在取整档文件到手机",
-      run: () =>
-        xhrFetchBlobWithProgress(url, signal, onProgress, expectedBytes),
-    },
-    {
-      label: "刚才那种取法没成功，换整份取法重试",
-      run: async () => {
-        const { blob, totalBytes } = await fetchBlobOnce(url, signal);
-        onProgress(blob.size, totalBytes ?? blob.size);
-        return new Blob([blob], { type: "audio/mp4" });
-      },
-    },
-  ];
-  if (expectedBytes > 2 * 1024 * 1024) {
-    attempts.push({
-      label: "整份取还是没成功，改成分块取再拼起来",
-      run: () => fetchBlobInRangeChunks(url, signal, expectedBytes, onProgress),
-    });
-  }
-  attempts.push({
+  const wholeFetchTimeoutMs =
+    expectedBytes > 0
+      ? Math.min(360_000, Math.max(90_000, (expectedBytes / 250_000) * 1_000))
+      : 180_000;
+  const rangeAttempt = {
+    label: "改成分块取再拼起来",
+    run: () =>
+      fetchBlobInRangeChunks(
+        url,
+        signal,
+        expectedBytes,
+        onProgress,
+        opts?.onAttempt,
+      ),
+  };
+  const xhrAttempt = {
+    label: "换整份取法重试",
+    run: () => xhrFetchBlobWithProgress(url, signal, onProgress, expectedBytes),
+  };
+  const fetchAttempt = {
     label: "再整份取一次",
     run: async () => {
-      const { blob, totalBytes } = await fetchBlobOnce(url, signal);
+      const { blob, totalBytes } = await fetchBlobOnce(
+        url,
+        signal,
+        undefined,
+        wholeFetchTimeoutMs,
+      );
       onProgress(blob.size, totalBytes ?? blob.size);
       return new Blob([blob], { type: "audio/mp4" });
     },
-  });
+  };
+  // v7.1 顺序：大文件（>4 MB）先分块逐块取、进度实时走；
+  // 小文件/大小未知先 XHR 报进度。哪种挂住都有超时，超时
+  // 自动换下一种，不再卡在 0 B 不动。
+  const attempts =
+    expectedBytes > 4 * 1024 * 1024
+      ? [rangeAttempt, xhrAttempt, fetchAttempt]
+      : expectedBytes > 2 * 1024 * 1024
+        ? [xhrAttempt, fetchAttempt, rangeAttempt]
+        : [xhrAttempt, fetchAttempt];
   let lastError: Error | null = null;
   for (let i = 0; i < attempts.length; i += 1) {
     if (signal.aborted) throw abortError();
     const attempt = attempts[i];
     if (!attempt) continue;
+    if (i === 0 && attempt === rangeAttempt) {
+      opts?.onAttempt?.(
+        `这档比较大（${fmtBytes(expectedBytes)}），分块取到手机：每块约 2 MB、共 ${Math.ceil(expectedBytes / (2 * 1024 * 1024))} 块，取完一块进度就往前走一块…`,
+      );
+    }
     if (i > 0) {
-      opts?.onAttempt?.(`${attempt.label}…`);
-      onProgress(0, expectedBytes > 0 ? expectedBytes : null);
-      await sleep(1_200 * i);
+      opts?.onAttempt?.(
+        `刚才那种取法没成功（${lastError?.message ?? "未知原因"}），${attempt.label}…`,
+      );
+      await sleep(800 * i);
       if (signal.aborted) throw abortError();
     }
+    onProgress(0, expectedBytes > 0 ? expectedBytes : null);
     try {
       const blob = await attempt.run();
       if (blob.size > 0) return blob;
@@ -7856,9 +8069,11 @@ export function App() {
    *  .m4a；以前已拼好的旧整档服务端读不回字节、没封装缓存，
    *  就取整档到手机后用同一份封装代码（server/src/m4a.ts）
    *  在手机上封装。正在播的节目内存里已备好整档就用那份封
-   *  装，不再向云端取。取文件走 fetchBlobWithProgress 多层
-   *  取法（XHR 报进度 / 整份 blob / 分块拼，v6.9）；取失败
-   *  向服务端重新确认整档再取一轮。封装完校验文件头是 ftyp，
+   *  装，不再向云端取。取文件走 fetchBlobWithProgress（v7.1：
+   *  大文件优先 2 MB 分块逐块取、进度实时走，单块失败只重试
+   *  这一块，每种取法都有超时、超时自动换下一种，不再卡在
+   *  70% 已取 0 B）；取失败向服务端重新确认整档再取一轮。
+   *  封装完校验文件头是 ftyp，
    *  封装不了如实报错，绝不把名实不符的文件存到手机。 */
   const fetchM4aBlobForPhone = useCallback(
     async (
@@ -7870,6 +8085,9 @@ export function App() {
       onAttempt: (note: string) => void,
       onPackaging: () => void,
     ): Promise<Blob> => {
+      // v7.1：向云端确认整档/封装缓存这一步也写进进度面板，
+      // 不让面板停在「已取 0 B」看起来像卡死。
+      onAttempt("正在向云端确认整档，确认好就开始取到手机…");
       const prep = await api
         .prepareM4aDownload({ videoId: target.videoId })
         .catch(() => null);
@@ -14115,7 +14333,7 @@ export function App() {
               </p>
               <p>
                 <strong>下载到手机存到哪里（先分清单档和多选）：</strong>
-                单档下载（每档节目行后面的「下载到本地」、播放页的「下载到手机」）存下来直接是一个标准 .m4a 音频文件（真封装的 M4A 容器，不是把裸音频改个名字），点开就能播，不用解压；多选打包 zip 里面的每个 .m4a 也都是标准 .m4a。多选后点「统一下载到手机」（或打包整个分类/全部收藏）存下来是一个 zip 压缩包，<strong>zip 不能直接播放：</strong>要先在「文件」里点这个 zip 解压，解压出「听油管」文件夹后，点里面的 .m4a 节目播。下载一堆 zip 又播不了，就是还没解压。单档点一下就准备整档（还没拼好的先在云端预下载拼接），备好弹出系统保存面板，文件名就是节目名。默认建议存到：<strong>文件 &gt; 下载（或你在面板里选的位置）&gt; 听油管 &gt; 这档节目所在的分类层级</strong>，比如节目在「学英语 / 听力」分类里，就存到「下载 / 听油管 / 学英语 / 听力」下面；未分类的节目直接放「下载 / 听油管」下面；还没收藏的节目（频道列表、最近播放）按频道名放一层，如「下载 / 听油管 / 频道名」。界面上点下载时也会把这档的建议路径写出来。这个文件夹位置只是建议、方便以后找：你可以按建议建「听油管」和分类文件夹，也可以随便放——全部放同一个位置、放别的文件夹、改文件夹名字都行，不影响播放；打包下载的 zip 解压出来的目录也可以整个移到你喜欢的位置。<br /><strong>下载下来的音频用什么播：</strong>存到手机的是标准 .m4a 音频文件（7.0 起下载前先无损封装成真正的 M4A 容器；以前下载的若在 foobar2000 里报不支持格式/文件损坏，那是旧版把裸音频改名 .m4a 了，重新下载一次就是好的），系统「文件」自带播放可以直接点开听；也可以用 foobar2000、VLC、Infuse、nPlayer 这类播放器打开播（foobar2000 把存好的文件夹加进媒体库扫描就能认出节目）（在「文件」里长按节目文件，选共享，再选 VLC / Infuse / nPlayer；或者在播放器里从「文件」导入这个文件/文件夹），这些原生播放器息屏也能一直播。打包 zip 解压后整个「听油管」文件夹也可以导入 VLC / Infuse / nPlayer，按分类文件夹找节目听。如果「文件」自带播放打不开某一档，换 foobar2000 或 VLC 打开一般就能播。<br />要说明 iPhone 的限制：网页不能直接写进手机文件夹、不能自动建目录，iPhone 也没有安卓那种默认下载目录，所以最后存到哪个位置要在系统保存面板里由你选（选「存储到文件」，再选「下载」或你想要的位置；「听油管」和分类文件夹不存在的话，先在「文件」里建好，或者用下面的打包下载一次得到整套目录）。准备花的时间长时面板可能弹不出来，文件会留在界面底部，点「选保存位置保存到手机」再选一次就行，不用重新准备。<br /><strong>统一下载到手机 / 打包下载到手机（整套分类目录）：</strong>节目清单批量工具栏上方有整行按钮：勾选（单选/多选/全选）后它叫「统一下载到手机」，点一下把勾选的节目音频统一打包下载到你在保存面板指定的手机本地路径；没勾选、在某个分类里点，就打包整个分类（含子分类）；在节目收藏最外层没勾选点，就打包全部收藏。打出来是一个 zip，zip 里面已经按听油管分类层级建好文件夹：听油管 / 分类 / 子分类 / 节目.m4a（空分类也建文件夹，未分类节目直接在「听油管」下面）。建议把 zip 存到「文件 &gt; 下载」，存好后在「文件」里点这个 zip 解压，就得到一整套「听油管」目录，里面的节目可以用系统「文件」自带播放点开听，也可以用 VLC、Infuse、nPlayer 打开播（在「文件」里长按节目文件选共享再选播放器，或在播放器里从「文件」导入这个文件夹），息屏也能播。下载时两条线同时跑：已经拼好整档的节目先开始取到手机，同时还没拼好的节目开始云端预下载拼接，哪档拼好就接着取哪档，不等全部拼完才开始；最后仍打成一个 zip 保存。界面底部有进度面板，明明白白显示：正在取哪一档到手机、同时云端正在预下载拼接哪一档、各档百分比和段数、已取到手机多少档/多少字节、总进度百分之多少，也能取消。全部取完会打 zip 并弹出系统保存面板：你在面板里选位置点保存，这一步系统不给网页进度，面板会写明状态；点完保存、面板返回后，进度面板会提示保存完成（网页看不到你选的位置，请到「文件」里确认），然后记得点 zip 解压再播里面的节目。<br />平时播放的音频还是存在服务端，拼接成整档后只删除片段、整档一直保留在服务端；播放时只把当前一档的完整文件备到手机内存，换节目、听完或退出空间就释放。「下载到手机」只是把整档复制一份到你选的位置，不会删除服务端整档；存到手机的那份也不受服务端上限清理影响。封面小图单独存手机本地：封面只在亮屏取一次，播放界面和锁屏只用本地封面，息屏不向云端取封面；截取画面也只在亮屏点按钮时取。
+                单档下载（每档节目行后面的「下载到本地」、播放页的「下载到手机」）存下来直接是一个标准 .m4a 音频文件（真封装的 M4A 容器，不是把裸音频改个名字），点开就能播，不用解压；多选打包 zip 里面的每个 .m4a 也都是标准 .m4a。多选后点「统一下载到手机」（或打包整个分类/全部收藏）存下来是一个 zip 压缩包，<strong>zip 不能直接播放：</strong>要先在「文件」里点这个 zip 解压，解压出「听油管」文件夹后，点里面的 .m4a 节目播。下载一堆 zip 又播不了，就是还没解压。单档点一下就准备整档（还没拼好的先在云端预下载拼接），大文件分块取到手机、进度一块一块往前走（见下面统一下载的大文件说明），备好弹出系统保存面板，文件名就是节目名。默认建议存到：<strong>文件 &gt; 下载（或你在面板里选的位置）&gt; 听油管 &gt; 这档节目所在的分类层级</strong>，比如节目在「学英语 / 听力」分类里，就存到「下载 / 听油管 / 学英语 / 听力」下面；未分类的节目直接放「下载 / 听油管」下面；还没收藏的节目（频道列表、最近播放）按频道名放一层，如「下载 / 听油管 / 频道名」。界面上点下载时也会把这档的建议路径写出来。这个文件夹位置只是建议、方便以后找：你可以按建议建「听油管」和分类文件夹，也可以随便放——全部放同一个位置、放别的文件夹、改文件夹名字都行，不影响播放；打包下载的 zip 解压出来的目录也可以整个移到你喜欢的位置。<br /><strong>下载下来的音频用什么播：</strong>存到手机的是标准 .m4a 音频文件（7.0 起下载前先无损封装成真正的 M4A 容器；以前下载的若在 foobar2000 里报不支持格式/文件损坏，那是旧版把裸音频改名 .m4a 了，重新下载一次就是好的），系统「文件」自带播放可以直接点开听；也可以用 foobar2000、VLC、Infuse、nPlayer 这类播放器打开播（foobar2000 把存好的文件夹加进媒体库扫描就能认出节目）（在「文件」里长按节目文件，选共享，再选 VLC / Infuse / nPlayer；或者在播放器里从「文件」导入这个文件/文件夹），这些原生播放器息屏也能一直播。打包 zip 解压后整个「听油管」文件夹也可以导入 VLC / Infuse / nPlayer，按分类文件夹找节目听。如果「文件」自带播放打不开某一档，换 foobar2000 或 VLC 打开一般就能播。<br />要说明 iPhone 的限制：网页不能直接写进手机文件夹、不能自动建目录，iPhone 也没有安卓那种默认下载目录，所以最后存到哪个位置要在系统保存面板里由你选（选「存储到文件」，再选「下载」或你想要的位置；「听油管」和分类文件夹不存在的话，先在「文件」里建好，或者用下面的打包下载一次得到整套目录）。准备花的时间长时面板可能弹不出来，文件会留在界面底部，点「选保存位置保存到手机」再选一次就行，不用重新准备。<br /><strong>统一下载到手机 / 打包下载到手机（整套分类目录）：</strong>节目清单批量工具栏上方有整行按钮：勾选（单选/多选/全选）后它叫「统一下载到手机」，点一下把勾选的节目音频统一打包下载到你在保存面板指定的手机本地路径；没勾选、在某个分类里点，就打包整个分类（含子分类）；在节目收藏最外层没勾选点，就打包全部收藏。打出来是一个 zip，zip 里面已经按听油管分类层级建好文件夹：听油管 / 分类 / 子分类 / 节目.m4a（空分类也建文件夹，未分类节目直接在「听油管」下面）。建议把 zip 存到「文件 &gt; 下载」，存好后在「文件」里点这个 zip 解压，就得到一整套「听油管」目录，里面的节目可以用系统「文件」自带播放点开听，也可以用 VLC、Infuse、nPlayer 打开播（在「文件」里长按节目文件选共享再选播放器，或在播放器里从「文件」导入这个文件夹），息屏也能播。下载时两条线同时跑：已经拼好整档的节目先开始取到手机，同时还没拼好的节目开始云端预下载拼接，哪档拼好就接着取哪档，不等全部拼完才开始；最后仍打成一个 zip 保存。<strong>大文件取到手机的进度（7.1）：</strong>整档比较大（比如几十 MB 的长节目）时，取到手机这一步改成分块取：每块约 2 MB 逐块取，进度面板的已取字节和百分比会一块一块往前走，总进度先到 70% 表示云端整档已拼好、后面 30% 是取到手机的过程。某一块没取到只重试这一块（面板会写明正在重试第几块），已取到的不用从头来；某种取法挂住超时会自动换下一种取法，不会长时间停在已取 0 B 不动。实在取不到会如实报错，云端整档还在，过一会儿再点一次就行。界面底部有进度面板，明明白白显示：正在取哪一档到手机、同时云端正在预下载拼接哪一档、各档百分比和段数、已取到手机多少档/多少字节、总进度百分之多少，也能取消。全部取完会打 zip 并弹出系统保存面板：你在面板里选位置点保存，这一步系统不给网页进度，面板会写明状态；点完保存、面板返回后，进度面板会提示保存完成（网页看不到你选的位置，请到「文件」里确认），然后记得点 zip 解压再播里面的节目。<br />平时播放的音频还是存在服务端，拼接成整档后只删除片段、整档一直保留在服务端；播放时只把当前一档的完整文件备到手机内存，换节目、听完或退出空间就释放。「下载到手机」只是把整档复制一份到你选的位置，不会删除服务端整档；存到手机的那份也不受服务端上限清理影响。封面小图单独存手机本地：封面只在亮屏取一次，播放界面和锁屏只用本地封面，息屏不向云端取封面；截取画面也只在亮屏点按钮时取。
               </p>
               <p>
                 <strong>服务端整档保留、占用和上限：</strong>
