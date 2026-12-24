@@ -1,0 +1,8 @@
+{
+  "description": "A simple test space where the user pastes a YouTube program link and listens to its audio, fetched cloud-side in low-bitrate segments and played in the space.",
+  "entry": "client/dist/index.html",
+  "name": "听油管",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "you-guan-yin-pin-ce-shi"
+}

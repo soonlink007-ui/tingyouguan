@@ -1,0 +1,104 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1797910757933,
+      "tag": "0001_initial",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797910757933,
+      "tag": "0002_programs_and_segments",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797911132914,
+      "tag": "0003_cover_storyboard_and_segment_scheme",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1797912559515,
+      "tag": "0004_favorites_programs_and_channels",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797913398975,
+      "tag": "0005_settings_and_cache_timestamps",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797914228012,
+      "tag": "0006_categories_and_favorite_category_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797914433185,
+      "tag": "0007_nested_categories_parent_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1797914727717,
+      "tag": "0008_ai_recommendations",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1797916803336,
+      "tag": "0009_chat_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797939348742,
+      "tag": "0010_download_jobs_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798000191952,
+      "tag": "0011_play_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798040528465,
+      "tag": "0012_local_stored_programs_mark",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798075405597,
+      "tag": "0013_channel_folder_display_name_and_parent_category",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1798081057323,
+      "tag": "0014_chat_message_copy_text",
+      "breakpoints": true
+    }
+  ]
+}

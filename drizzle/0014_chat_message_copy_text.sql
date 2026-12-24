@@ -1,0 +1,1 @@
+ALTER TABLE chat_messages ADD COLUMN copy_text TEXT NOT NULL DEFAULT '';
